@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Terradle — the daily geography game</title>
+<meta name="description" content="Terradle: find five places a day on a borderless globe. One guess each, 5,000 points on the line.">
+<meta name="theme-color" content="#0b1020">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='42' fill='%232b6cb0'/%3E%3Cpath d='M20 38q18-14 34-4t26 6M26 68q16 12 34 4t20-8' stroke='%237fd08c' stroke-width='9' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand">
+      <h1>Terradle</h1>
+      <span id="daily-label" class="daily-label">#–</span>
+    </div>
+    <div class="topbar-right">
+      <span id="streak-label" class="streak-label" hidden></span>
+      <button id="help-btn" class="icon-btn" type="button" aria-label="How to play">?</button>
+    </div>
+  </header>
+
+  <nav id="mode-tabs" role="tablist" aria-label="Game mode">
+    <button id="tab-daily" class="tab is-active" type="button" role="tab" aria-selected="true">Daily</button>
+    <button id="tab-practice" class="tab" type="button" role="tab" aria-selected="false">Practice</button>
+  </nav>
+
+  <section id="practice-bar" hidden>
+    <label for="region-select">Region</label>
+    <select id="region-select"></select>
+    <button id="practice-new" class="btn btn-ghost" type="button">New game</button>
+  </section>
+
+  <section id="prompt-bar" aria-live="polite">
+    <div class="prompt-main">
+      <span id="round-label" class="round-label">Round –/5</span>
+      <p id="prompt-text" class="prompt-text">Loading…</p>
+    </div>
+    <div class="score-box">
+      <span class="score-caption">Score</span>
+      <span id="score-label" class="score-label">0</span>
+    </div>
+  </section>
+
+  <main id="globe-wrap">
+    <div id="globe-container" aria-label="Interactive globe. Drag to spin, tap to drop a pin."></div>
+    <div id="globe-controls">
+      <button id="zoom-in" class="globe-btn" type="button" aria-label="Zoom in">+</button>
+      <button id="zoom-out" class="globe-btn" type="button" aria-label="Zoom out">−</button>
+      <button id="north-up" class="globe-btn globe-btn-wide" type="button" aria-label="Reset orientation, north up">N↑</button>
+    </div>
+    <p id="globe-hint" class="globe-hint">Drag to spin · tap to drop a pin</p>
+    <div id="globe-error" class="globe-error" hidden></div>
+  </main>
+
+  <section id="panel">
+    <!-- Guessing -->
+    <div id="panel-guess">
+      <p id="guess-status" class="guess-status">Tap the globe to place your pin.</p>
+      <button id="confirm-btn" class="btn btn-primary" type="button" disabled>Confirm guess</button>
+    </div>
+
+    <!-- Reveal -->
+    <div id="panel-reveal" hidden>
+      <div class="reveal-head">
+        <p id="reveal-place" class="reveal-place"></p>
+        <span id="reveal-bullseye" class="bullseye-badge" hidden>Bullseye</span>
+      </div>
+      <p class="reveal-distance"><span id="reveal-miles"></span><span id="reveal-km" class="reveal-km"></span></p>
+      <p id="reveal-points" class="reveal-points"></p>
+      <button id="next-btn" class="btn btn-primary" type="button">Next</button>
+    </div>
+
+    <!-- End of game -->
+    <div id="panel-end" hidden>
+      <p id="end-title" class="end-title"></p>
+      <p class="end-total"><span id="end-score"></span><span class="end-total-max"> / 5,000</span></p>
+      <p id="end-verdict" class="end-verdict"></p>
+      <ol id="end-rounds" class="end-rounds"></ol>
+      <p id="end-stats" class="end-stats"></p>
+      <p id="end-countdown" class="end-countdown"></p>
+      <div class="end-actions">
+        <button id="share-btn" class="btn btn-primary" type="button">Share result</button>
+        <button id="end-practice-btn" class="btn btn-ghost" type="button">Practice</button>
+        <button id="end-again-btn" class="btn btn-ghost" type="button" hidden>Play again</button>
+      </div>
+    </div>
+  </section>
+
+  <footer id="footer">
+    <span>New puzzle daily at midnight ET</span>
+  </footer>
+</div>
+
+<div id="help-modal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="help-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="help-title">How to play</h2>
+      <button id="help-close" class="icon-btn" type="button" aria-label="Close">✕</button>
+    </div>
+    <ul class="help-list">
+      <li>Each day has <strong>5 places</strong> to find on a borderless globe — no labels, no borders while you guess.</li>
+      <li><strong>Drag</strong> to spin, <strong>scroll or pinch</strong> to zoom, two-finger <strong>twist</strong> to roll the globe. <strong>Tap</strong> to drop your pin; tap again to move it.</li>
+      <li>Press <strong>Confirm guess</strong> to lock it in. Dragging never submits.</li>
+      <li>Each round is worth up to <strong>1,000 points</strong> — the closer your pin, the more you score. Land within <strong>50 km</strong> of the target (plus a tolerance allowance for large places) for a <strong>bullseye</strong>.</li>
+      <li>On the reveal, borders and labels fade in so you can see exactly where you landed.</li>
+      <li>The daily resets at <strong>midnight Eastern</strong>. Practice mode is unlimited and doesn't affect your streak.</li>
+    </ul>
+    <button id="help-start" class="btn btn-primary" type="button">Start playing</button>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden role="status"></div>
+
+<!-- Three.js r147: last line of clean UMD builds (r150+ deprecates build/three.min.js, removed in r160). -->
+<script src="https://unpkg.com/three@0.147.0/build/three.min.js"></script>
+<script src="https://unpkg.com/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+<script src="js/game-logic.js"></script>
+<script src="js/globe.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
