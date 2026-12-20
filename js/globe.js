@@ -73,6 +73,36 @@
   function deg(r) { return r * 180 / Math.PI; }
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
+  /* ---------- motion tuning (pure helpers, unit-tested) ----------
+   * All smoothing is exponential in elapsed time, so motion feels the
+   * same at 60Hz, 120Hz, or when pointer events arrive in bursts. */
+  var CAM_MIN_DIST = 1.05; // 0.05R altitude, matching the artifact build
+  var CAM_MAX_DIST = 4.6;
+
+  // Fraction of the remaining gap to close over dt seconds for a
+  // first-order lag with time constant tau.
+  function dampFactor(dt, tau) {
+    if (dt <= 0) return 0;
+    return 1 - Math.exp(-dt / tau);
+  }
+
+  // Drag sensitivity multiplier vs camera distance. At the default
+  // distance a full-width drag spins ~180deg; zoomed in, the same drag
+  // must move the ground under the finger by a similar screen amount,
+  // so sensitivity scales down with altitude instead of staying fixed
+  // (fixed sensitivity at deep zoom was the main "jumpy" complaint).
+  function dragScaleForDistance(dist) {
+    return clamp((dist - 1) / 1.9, 0.035, 1);
+  }
+
+  // Latitude span (degrees) for the high-resolution detail patch at a
+  // given camera distance: roughly 2.2x the visible height, so panning
+  // a little doesn't immediately run off the patch edge.
+  function detailSpanDeg(dist) {
+    var visible = 2 * deg(Math.atan(Math.tan(rad(21)) * Math.max(0.01, dist - 1)));
+    return clamp(visible * 2.2, 3, 72);
+  }
+
   function latLonToVec3(lat, lon, radius) {
     var r = radius == null ? R : radius;
     var phi = rad(90 - lat);
@@ -178,9 +208,10 @@
     var canvas = renderer.domElement;
 
     var scene = new THREE.Scene();
-    var camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100);
+    var camera = new THREE.PerspectiveCamera(42, 1, 0.01, 100);
     var camDist = 2.9;
-    var CAM_MIN = 1.45, CAM_MAX = 4.6;
+    var camDistTarget = 2.9; // zoom eases toward this every frame
+    var CAM_MIN = CAM_MIN_DIST, CAM_MAX = CAM_MAX_DIST;
     camera.position.set(0, 0, camDist);
 
     scene.add(new THREE.AmbientLight(0xffffff, 0.95));
@@ -215,14 +246,13 @@
     var earth = new THREE.Mesh(new THREE.SphereGeometry(R, 96, 96), earthMat);
     world.add(earth);
 
-    // Atmosphere rim.
-    var atmo = new THREE.Mesh(
-      new THREE.SphereGeometry(R * 1.025, 64, 64),
-      new THREE.MeshBasicMaterial({
-        color: 0x4d7dd1, transparent: true, opacity: 0.14,
-        side: THREE.BackSide, depthWrite: false
-      })
-    );
+    // Atmosphere rim (fades out at deep zoom, when the camera is
+    // inside it and it would just wash over the surface).
+    var atmoMat = new THREE.MeshBasicMaterial({
+      color: 0x4d7dd1, transparent: true, opacity: 0.14,
+      side: THREE.BackSide, depthWrite: false
+    });
+    var atmo = new THREE.Mesh(new THREE.SphereGeometry(R * 1.025, 64, 64), atmoMat);
     scene.add(atmo);
 
     function loadTexture(urls, apply) {
@@ -292,11 +322,14 @@
     })();
 
     // Country labels (sprites; depth-tested so the far side stays hidden).
+    var labelSprites = [];
     LABELS.forEach(function (entry) {
       var sprite = makeLabelSprite(entry[0]);
       sprite.position.copy(latLonToVec3(entry[1], entry[2], R * 1.012));
+      sprite.userData.baseScale = sprite.scale.clone();
       overlayMats.push({ mat: sprite.material, max: 0.95 });
       overlay.add(sprite);
+      labelSprites.push(sprite);
     });
 
     // Borders: fetched lazily in the background; the game never blocks on it.
@@ -336,6 +369,126 @@
     // Warm the cache after first paint so the first reveal already has borders.
     if ('requestIdleCallback' in window) requestIdleCallback(loadBorders, { timeout: 4000 });
     else setTimeout(loadBorders, 1500);
+
+    /* ---------- deep-zoom detail patch ----------
+     * The base texture is 4096px across (~9.8 km/px at the equator),
+     * which is mush at the 0.05R zoom floor. The artifact build ships
+     * lazy detail tiles; a static GitHub Pages build can't push binary
+     * tiles through this repo's tooling, so instead, when zoomed in,
+     * we drape one spherical patch textured from NASA GIBS WMS
+     * (Blue Marble shaded relief/bathymetry, 500m source) covering
+     * ~2.2x the visible area at 1024px. At the zoom floor that's
+     * roughly 0.5 km/px — sharper than the artifact's tiles. The patch
+     * is refreshed (debounced) when the view center or zoom moves
+     * materially; the old patch stays up until the new one loads, and
+     * any failure silently leaves the base texture. One patch at a
+     * time, disposed on replace, so memory stays bounded. */
+    var GIBS_WMS = 'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi' +
+      '?SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0&CRS=EPSG:4326' +
+      '&WIDTH=1024&HEIGHT=1024&FORMAT=image/jpeg' +
+      '&LAYERS=BlueMarble_ShadedRelief_Bathymetry&BBOX=';
+    var detailPatch = null;       // THREE.Mesh or null
+    var detailCenter = null;      // {lat, lon} the patch was built for
+    var detailSpan = 0;           // latitude span in degrees
+    var detailRequestKey = '';    // key of the in-flight / last request
+    var detailRetryAfter = 0;     // timestamp; back off after failures
+    var lastDetailCheck = 0;
+
+    function viewCenterLatLon() {
+      var facingLocal = new THREE.Vector3(0, 0, 1)
+        .applyQuaternion(world.quaternion.clone().invert());
+      return vec3ToLatLon(facingLocal);
+    }
+
+    function buildPatchGeometry(lat0, lat1, lon0, lon1) {
+      var SEG_X = 56, SEG_Y = 40;
+      var positions = [], normals = [], uvs = [], indices = [];
+      for (var j = 0; j <= SEG_Y; j++) {
+        var lat = lat0 + (lat1 - lat0) * (j / SEG_Y);
+        for (var i = 0; i <= SEG_X; i++) {
+          var lon = lon0 + (lon1 - lon0) * (i / SEG_X);
+          var p = latLonToVec3(lat, lon, R * 1.0012);
+          positions.push(p.x, p.y, p.z);
+          var n = p.clone().normalize();
+          normals.push(n.x, n.y, n.z);
+          uvs.push(i / SEG_X, j / SEG_Y);
+        }
+      }
+      for (var y = 0; y < SEG_Y; y++) {
+        for (var x = 0; x < SEG_X; x++) {
+          var a = y * (SEG_X + 1) + x, b = a + 1, c = a + SEG_X + 1, d = c + 1;
+          indices.push(a, c, b, b, c, d);
+        }
+      }
+      var geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geo.setIndex(indices);
+      return geo;
+    }
+
+    function updateDetailPatch(now) {
+      if (now - lastDetailCheck < 200) return;
+      lastDetailCheck = now;
+      if (camDist > 2.05 || now < detailRetryAfter) return;
+      var center = viewCenterLatLon();
+      var spanLat = detailSpanDeg(camDist);
+      if (detailCenter && detailSpan > 0) {
+        var dLat = center.lat - detailCenter.lat;
+        var dLon = (center.lon - detailCenter.lon) *
+          Math.cos(rad(clamp(center.lat, -80, 80)));
+        var moved = Math.hypot(dLat, dLon);
+        var ratio = spanLat / detailSpan;
+        if (moved < detailSpan * 0.26 && ratio > 0.72 && ratio < 1.38) return;
+      }
+      var spanLon = Math.min(170, spanLat * Math.max(0.6, camera.aspect) /
+        Math.max(0.35, Math.cos(rad(clamp(center.lat, -80, 80)))));
+      var lat0 = clamp(center.lat - spanLat / 2, -88, 88);
+      var lat1 = clamp(center.lat + spanLat / 2, -88, 88);
+      var lon0 = center.lon - spanLon / 2;
+      // Shift the window into [-180, 180] for the WMS bbox; the patch
+      // geometry uses the same shifted longitudes (latLonToVec3 is
+      // periodic, so placement is unchanged).
+      while (lon0 < -180) lon0 += 360;
+      while (lon0 + spanLon > 180) lon0 -= 360;
+      if (lon0 < -180) { lon0 = -180; spanLon = Math.min(spanLon, 360); }
+      var lon1 = lon0 + spanLon;
+      var key = [lat0, lon0, lat1, lon1].map(function (v) {
+        return v.toFixed(2);
+      }).join(',');
+      if (key === detailRequestKey) return;
+      detailRequestKey = key;
+      // EPSG:4326 in WMS 1.3.0 takes BBOX as lat,lon.
+      var url = GIBS_WMS + lat0.toFixed(4) + ',' + lon0.toFixed(4) + ',' +
+        lat1.toFixed(4) + ',' + lon1.toFixed(4);
+      new THREE.TextureLoader().load(url, function (tex) {
+        if (key !== detailRequestKey) { tex.dispose(); return; }
+        if (THREE.sRGBEncoding) tex.encoding = THREE.sRGBEncoding;
+        tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        var mesh = new THREE.Mesh(
+          buildPatchGeometry(lat0, lat1, lon0, lon1),
+          new THREE.MeshPhongMaterial({
+            map: tex, shininess: 8, specular: new THREE.Color(0x222222),
+            transparent: true, opacity: 0,
+            polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
+          })
+        );
+        if (detailPatch) {
+          world.remove(detailPatch);
+          detailPatch.geometry.dispose();
+          if (detailPatch.material.map) detailPatch.material.map.dispose();
+          detailPatch.material.dispose();
+        }
+        detailPatch = mesh;
+        detailCenter = center;
+        detailSpan = spanLat;
+        world.add(mesh);
+      }, undefined, function () {
+        if (key === detailRequestKey) detailRequestKey = '';
+        detailRetryAfter = performance.now() + 30000;
+      });
+    }
 
     /* ---------- pins + arc ---------- */
     var guessPin = makePin(GUESS_COLOR);
@@ -397,10 +550,12 @@
         start: performance.now(),
         dur: durMs == null ? 900 : durMs
       };
+      camDistTarget = anim.toD;
       inertia.active = false;
+      pendingRot.identity();
     }
     function focusOn(lat, lon, distance) {
-      animateTo(northUpQuaternion(lat, lon), distance == null ? camDist : distance);
+      animateTo(northUpQuaternion(lat, lon), distance == null ? camDistTarget : distance);
     }
     function frameBoth(a, b) {
       var va = latLonToVec3(a.lat, a.lon, R).normalize();
@@ -421,38 +576,61 @@
       animateTo(northUpQuaternion(center.lat, center.lon), dist, 1100);
     }
 
-    /* ---------- interaction ---------- */
+    /* ---------- interaction ----------
+     * Movement model: pointer events never rotate the globe directly.
+     * They accumulate into pendingRot / camDistTarget, and the render
+     * loop eases toward those targets with time-based exponential
+     * damping. That removes the old jumpiness, which came from
+     * (a) applying each pointermove as an instant step, (b) drag
+     * sensitivity that ignored zoom level, (c) inertia speed measured
+     * in radians-per-event and decayed per frame (so fling strength
+     * depended on event rate and refresh rate), and (d) instant
+     * zoom steps from wheel/pinch/buttons. */
     var pinEnabled = true;
-    // Single threshold for tap vs drag: movement up to this many px is
-    // a tap (pin drop); beyond it the gesture rotates the globe and
-    // must never also drop a pin on release.
-    var TAP_MAX_PX = 4;
-    var FLING_MIN_PX = 8; // below this a drag rotates but doesn't fling
+    var TAP_MAX_PX = 6;
+    var FLING_MIN_PX = 10;
     var pointers = new Map();
     var dragDist = 0, downTime = 0, lastX = 0, lastY = 0;
-    var pinchDist = 0, twistAngle = 0, multiTouch = false;
-    var inertia = { active: false, axis: new THREE.Vector3(0, 1, 0), speed: 0 };
+    var downX = 0, downY = 0, dragActive = false;
+    var pinchDist = 0, twistAngle = 0, pinchCx = 0, pinchCy = 0;
+    var multiTouch = false;
+    var pendingRot = new THREE.Quaternion(); // rotation queued by input
+    var inertia = { active: false, axis: new THREE.Vector3(0, 1, 0), speed: 0 }; // rad/s
+    var velAxis = new THREE.Vector3(0, 1, 0), velSpeed = 0, lastMoveTime = 0;
+
+    function queueRotation(q) { pendingRot.premultiply(q); }
 
     function rotateBy(dx, dy) {
-      // Trackball around camera axes: dx spins around screen-up,
-      // dy tilts around screen-right. Scale so a full-width drag ~ 180deg.
-      var k = Math.PI / Math.max(240, container.clientWidth || 360);
+      // Trackball around camera axes, sensitivity scaled by altitude
+      // so the ground tracks the finger at any zoom.
+      var k = Math.PI / Math.max(240, container.clientWidth || 360) *
+        dragScaleForDistance(camDistTarget);
       var q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), dx * k);
       var q2 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), dy * k);
       q.multiply(q2);
-      world.quaternion.premultiply(q);
-      var angle = 2 * Math.acos(clamp(q.w, -1, 1));
-      if (angle > 0.0001) {
-        inertia.axis.set(q.x, q.y, q.z).normalize();
-        inertia.speed = angle; // radians per pointermove-ish; decayed per frame
+      queueRotation(q);
+      // Smoothed angular velocity (rad/s) for the release fling.
+      var angle = 2 * Math.acos(clamp(Math.abs(q.w), -1, 1));
+      var now = performance.now();
+      var dtMove = clamp((now - lastMoveTime) / 1000, 0.008, 0.1);
+      lastMoveTime = now;
+      if (angle > 0.00001) {
+        var axis = new THREE.Vector3(q.x, q.y, q.z);
+        if (axis.lengthSq() > 1e-12) {
+          axis.normalize();
+          if (q.w < 0) axis.negate();
+          if (velSpeed > 0 && axis.dot(velAxis) < 0) axis.negate();
+          velAxis.lerp(axis, 0.4).normalize();
+          velSpeed = Math.min(7, velSpeed * 0.6 + (angle / dtMove) * 0.4);
+        }
       }
     }
     function rollBy(dAngle) {
-      var q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), dAngle);
-      world.quaternion.premultiply(q);
+      queueRotation(new THREE.Quaternion()
+        .setFromAxisAngle(new THREE.Vector3(0, 0, 1), dAngle));
     }
     function zoomBy(factor) {
-      camDist = clamp(camDist * factor, CAM_MIN, CAM_MAX);
+      camDistTarget = clamp(camDistTarget * factor, CAM_MIN, CAM_MAX);
       anim = null;
     }
 
@@ -475,64 +653,92 @@
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       anim = null;
       inertia.active = false;
+      pendingRot.identity(); // grabbing the globe stops it dead
+      velSpeed = 0;
+      lastMoveTime = performance.now();
       if (pointers.size === 1) {
         dragDist = 0;
+        dragActive = false;
         downTime = performance.now();
-        lastX = e.clientX; lastY = e.clientY;
+        downX = lastX = e.clientX;
+        downY = lastY = e.clientY;
         multiTouch = false;
       } else if (pointers.size === 2) {
         multiTouch = true;
         var p = Array.from(pointers.values());
         pinchDist = Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
         twistAngle = Math.atan2(p[1].y - p[0].y, p[1].x - p[0].x);
+        pinchCx = (p[0].x + p[1].x) / 2;
+        pinchCy = (p[0].y + p[1].y) / 2;
       }
     });
 
-    canvas.addEventListener('pointermove', function (e) {
+    function handleMove(e) {
       if (!pointers.has(e.pointerId)) return;
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pointers.size === 1) {
         var dx = e.clientX - lastX, dy = e.clientY - lastY;
         lastX = e.clientX; lastY = e.clientY;
         dragDist += Math.hypot(dx, dy);
-        if (dragDist > TAP_MAX_PX) rotateBy(dx, dy);
+        if (!dragActive) {
+          // Still within tap slop: don't rotate yet, but when the
+          // gesture does become a drag, apply the whole displacement
+          // from touch-down so there's no dead zone then a jump.
+          if (Math.hypot(e.clientX - downX, e.clientY - downY) <= TAP_MAX_PX) return;
+          dragActive = true;
+          rotateBy(e.clientX - downX, e.clientY - downY);
+        } else {
+          rotateBy(dx, dy);
+        }
       } else if (pointers.size === 2) {
         var p = Array.from(pointers.values());
         var d = Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
         var a = Math.atan2(p[1].y - p[0].y, p[1].x - p[0].x);
+        var cx = (p[0].x + p[1].x) / 2, cy = (p[0].y + p[1].y) / 2;
         if (pinchDist > 0 && d > 0) zoomBy(pinchDist / d);
         var da = a - twistAngle;
         if (da > Math.PI) da -= 2 * Math.PI;
         if (da < -Math.PI) da += 2 * Math.PI;
-        // Screen-space twist: fingers rotating clockwise should roll the
-        // globe clockwise as seen by the player (negative around +Z view axis
-        // in a y-up world, since screen y grows downward).
         rollBy(-da);
+        // Two-finger drag also pans, so pinch-zooming toward a spot
+        // doesn't fight a stationary center.
+        rotateBy(cx - pinchCx, cy - pinchCy);
         pinchDist = d;
         twistAngle = a;
+        pinchCx = cx; pinchCy = cy;
       }
+    }
+    canvas.addEventListener('pointermove', function (e) {
+      // Process coalesced sub-events so fast flicks keep their shape
+      // instead of collapsing into a few coarse steps.
+      var events = (typeof e.getCoalescedEvents === 'function')
+        ? e.getCoalescedEvents() : null;
+      if (events && events.length) events.forEach(handleMove);
+      else handleMove(e);
     });
 
     function endPointer(e) {
       var wasSingle = pointers.size === 1 && pointers.has(e.pointerId);
       pointers.delete(e.pointerId);
       if (pointers.size === 1) {
-        // One finger remains after pinch/twist: re-anchor so it doesn't jump,
-        // and don't let the remainder of this gesture count as a tap.
         var p = Array.from(pointers.values())[0];
-        lastX = p.x; lastY = p.y;
+        lastX = downX = p.x; lastY = downY = p.y;
+        dragActive = true; // remainder of gesture is a drag, never a tap
         multiTouch = true;
       }
       if (e.type === 'pointerup' && wasSingle && !multiTouch) {
-        var isTap = dragDist <= TAP_MAX_PX && performance.now() - downTime < 500;
+        var isTap = !dragActive && performance.now() - downTime < 500;
         if (isTap && pinEnabled) {
           var ll = pickLatLon(e.clientX, e.clientY);
           if (ll) {
             api.setGuessPin(ll.lat, ll.lon);
             onPin(ll.lat, ll.lon);
           }
-        } else if (dragDist > FLING_MIN_PX) {
-          inertia.active = true; // fling
+        } else if (dragDist > FLING_MIN_PX &&
+                   performance.now() - lastMoveTime < 120 && velSpeed > 0.25) {
+          inertia.axis.copy(velAxis);
+          inertia.speed = velSpeed; // rad/s, decayed by time in tick()
+          inertia.active = true;
         }
       }
       if (pointers.size === 0) multiTouch = false;
@@ -542,7 +748,8 @@
     canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     canvas.addEventListener('wheel', function (e) {
       e.preventDefault();
-      zoomBy(Math.exp(e.deltaY * 0.0012));
+      var delta = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1);
+      zoomBy(Math.exp(clamp(delta * 0.0012, -0.35, 0.35)));
     }, { passive: false });
 
     /* ---------- resize + render loop ---------- */
@@ -558,32 +765,76 @@
     resize();
 
     var raf = 0;
+    var lastTick = performance.now();
+    var IDENTITY_Q = new THREE.Quaternion();
     function tick(now) {
       raf = requestAnimationFrame(tick);
+      var dt = clamp((now - lastTick) / 1000, 0.001, 0.05);
+      lastTick = now;
       if (anim) {
         var t = clamp((now - anim.start) / anim.dur, 0, 1);
         var e = 1 - Math.pow(1 - t, 3); // easeOutCubic
         world.quaternion.slerpQuaternions(anim.fromQ, anim.toQ, e);
         camDist = anim.fromD + (anim.toD - anim.fromD) * e;
+        camDistTarget = camDist;
         if (t >= 1) anim = null;
-      } else if (inertia.active && pointers.size === 0) {
-        var q = new THREE.Quaternion().setFromAxisAngle(inertia.axis, inertia.speed);
-        world.quaternion.premultiply(q);
-        inertia.speed *= 0.94;
-        if (inertia.speed < 0.0004) inertia.active = false;
+      } else {
+        // Ease queued drag rotation in (tau ~45ms: responsive, but
+        // pointer-event bursts are absorbed instead of stepping).
+        var pendingAngle = 2 * Math.acos(clamp(Math.abs(pendingRot.w), -1, 1));
+        if (pendingAngle > 0.00001) {
+          var step = IDENTITY_Q.clone().slerp(pendingRot, dampFactor(dt, 0.045));
+          world.quaternion.premultiply(step);
+          pendingRot.multiply(step.clone().invert());
+        } else {
+          pendingRot.identity();
+        }
+        if (inertia.active && pointers.size === 0) {
+          var q = new THREE.Quaternion()
+            .setFromAxisAngle(inertia.axis, inertia.speed * dt);
+          world.quaternion.premultiply(q);
+          inertia.speed *= Math.exp(-dt / 0.5);
+          if (inertia.speed < 0.03) inertia.active = false;
+        }
+        // Zoom glides to its target instead of stepping.
+        camDist += (camDistTarget - camDist) * dampFactor(dt, 0.09);
+        if (Math.abs(camDistTarget - camDist) < 0.0005) camDist = camDistTarget;
       }
-      // Overlay fade-in on reveal. Hiding snaps to 0 immediately in
-      // hideOverlayInstant(), so this only animates upward in practice.
+      // Overlay fade-in on reveal (time-based). Hiding snaps to 0 in
+      // hideOverlayInstant(), so this only animates upward.
       if (overlayOpacity !== overlayTarget) {
-        var rate = overlayTarget > overlayOpacity ? 0.045 : 0.5;
-        overlayOpacity += clamp(overlayTarget - overlayOpacity, -rate, rate);
+        overlayOpacity += clamp(overlayTarget - overlayOpacity, -dt * 2.5, dt * 1.8);
         applyOverlayOpacity();
+      }
+      // Deep-zoom cosmetics: atmosphere and bump fade out, pins and
+      // labels shrink with altitude so they don't cover the target.
+      atmoMat.opacity = 0.14 * clamp((camDist - 1.08) / 0.5, 0, 1);
+      if (earthMat.bumpMap) {
+        earthMat.bumpScale = 0.6 * clamp((camDist - 1.05) / 0.8, 0.12, 1);
+      }
+      var pinScale = clamp((camDist - 0.92) / 1.98, 0.07, 1);
+      guessPin.scale.setScalar(pinScale);
+      targetPin.scale.setScalar(pinScale);
+      var labelScale = clamp((camDist - 0.9) / 2, 0.12, 1);
+      labelSprites.forEach(function (sprite) {
+        var b = sprite.userData.baseScale;
+        sprite.scale.set(b.x * labelScale, b.y * labelScale, 1);
+      });
+      // Detail patch: request/refresh when zoomed, fade by distance.
+      updateDetailPatch(now);
+      if (detailPatch) {
+        var targetOpacity = camDist < 1.95 ? 0.97 : 0;
+        var mat = detailPatch.material;
+        mat.opacity += (targetOpacity - mat.opacity) * dampFactor(dt, 0.18);
+        detailPatch.visible = mat.opacity > 0.01;
       }
       // Gentle pulse on the target ring.
       if (targetPin.visible) {
         var s = 1 + 0.35 * (0.5 + 0.5 * Math.sin(now * 0.005));
         targetPin.userData.ring.scale.set(s, s, 1);
       }
+      camera.near = clamp((camDist - 1) * 0.2, 0.002, 0.1);
+      camera.updateProjectionMatrix();
       camera.position.z = camDist;
       camera.lookAt(0, 0, 0);
       renderer.render(scene, camera);
@@ -632,10 +883,10 @@
         var facingLocal = new THREE.Vector3(0, 0, 1)
           .applyQuaternion(world.quaternion.clone().invert());
         var center = vec3ToLatLon(facingLocal);
-        animateTo(northUpQuaternion(center.lat, center.lon), camDist, 600);
+        animateTo(northUpQuaternion(center.lat, center.lon), camDistTarget, 600);
       },
-      zoomIn: function () { zoomBy(0.78); },
-      zoomOut: function () { zoomBy(1.28); },
+      zoomIn: function () { zoomBy(0.72); },
+      zoomOut: function () { zoomBy(1.39); },
       bordersLoaded: function () { return bordersState === 'done'; },
       dispose: function () {
         cancelAnimationFrame(raf);
@@ -650,6 +901,13 @@
     create: create,
     latLonToVec3: latLonToVec3,
     vec3ToLatLon: vec3ToLatLon,
-    northUpQuaternion: northUpQuaternion
+    northUpQuaternion: northUpQuaternion,
+    motion: {
+      CAM_MIN_DIST: CAM_MIN_DIST,
+      CAM_MAX_DIST: CAM_MAX_DIST,
+      dampFactor: dampFactor,
+      dragScaleForDistance: dragScaleForDistance,
+      detailSpanDeg: detailSpanDeg
+    }
   };
 })();

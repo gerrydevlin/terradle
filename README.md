@@ -64,4 +64,8 @@ or two later.
 Plain HTML/CSS/JavaScript, [Three.js](https://threejs.org/) via CDN for the
 globe, earth textures from a public CDN, and a 323-city dataset in
 `data/locations.json`. Game logic lives in `js/game-logic.js` with
-dependency-free tests in `tests/logic.test.js` (`node tests/logic.test.js`).
+dependency-free tests in `tests/logic.test.js` (`node tests/logic.test.js`);
+globe motion helpers are covered by `tests/motion.test.js`. The globe is
+full-bleed with HUD overlays; movement is time-damped (frame-rate
+independent), zoom reaches 0.05 Earth radii of altitude, and deep zoom
+drapes a NASA GIBS Blue Marble detail patch over the base texture.
